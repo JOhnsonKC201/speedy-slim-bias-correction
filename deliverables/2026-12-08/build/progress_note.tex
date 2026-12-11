@@ -1,0 +1,117 @@
+\documentclass[11pt]{article}
+\usepackage[margin=2.3cm]{geometry}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage[hidelinks]{hyperref}
+\usepackage{parskip}
+\input{numbers.tex}
+\graphicspath{{figures/}}
+
+\title{SPEEDY bias correction: hard water constraint with slab land}
+\author{Johnson K C}
+\date{8 December 2026}
+
+\begin{document}
+\maketitle
+
+Following your 3 December reply, I added a hard water-conservation
+constraint to the term, switched SPEEDY to its slab land model (jax-gcm 3.1),
+retrained on 1995-2014 (train 1995-2009, select 2010-2014) and ran the full
+AIMIP set: 1979-2024 with observed SST, plus uniform +2\,K and +4\,K, for two
+seeds of each constraint. Every number below is in results.xlsx.
+
+\section{The two constraints}
+
+Both sit inside the term, after its output layer, so the network is trained
+through them (as in ACnet and your aerosol work).
+\begin{itemize}
+  \item \textbf{column\_zero}: the humidity tendency is projected so that its
+        mass-weighted column integral is exactly zero. The term can move
+        water between levels but cannot add or remove it.
+  \item \textbf{rain}: the term gets one extra non-negative output, a rain
+        rate, and the humidity tendency is projected so that the column loses
+        exactly that much water, with the matching latent heating. This is the
+        ACnet idea.
+\end{itemize}
+I wrote down beforehand what would count as failure: global precipitation
+below 90\% of plain slab SPEEDY at either seed, positivity add-back above
+0.05\,mm/day, or beating plain on fewer than 3 of the 5 headline scores by
+more than the seed spread.
+
+\section{Result: the water budget closes, but the skill is gone}
+
+\begin{figure}[h]
+  \centering
+  \includegraphics[width=\linewidth]{summary.png}
+  \caption{Left: global precipitation (term rain hatched) and evaporation.
+  Right: RMSE of the 1979-2014 mean against ERA5, lower is better.}
+\end{figure}
+
+\begin{center}
+\begin{tabular}{lrrrrr}
+\toprule
+1979-2014, global, mm/day & plain & cz s0 & cz s7 & rain s0 & rain s7 \\
+\midrule
+precipitation (incl.\ term rain) & \PPlain & \PCzA & \PCzB & \PRainA & \PRainB \\
+\quad of which term rain & & & & \RainRainA & \RainRainB \\
+evaporation & \EPlain & \ECzA & \ECzB & \ERainA & \ERainB \\
+P $-$ E & \PmEPlain & \PmECzA & \PmECzB & \PmERainA & \PmERainB \\
+positivity add-back & \CapPlain & \CapCzA & \CapCzB & \CapRainA & \CapRainB \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{itemize}
+  \item \textbf{Water is fixed.} The November term rained 0.29\,mm/day
+        against 3.1 of evaporation. Now P and E agree to within 0.03\,mm/day
+        in all four runs, and the add-back stays far below the limit.
+  \item \textbf{The network still wants to dry the air.} Without the
+        projection, the column\_zero network would remove \SrcCzA\ to
+        \SrcCzB\,mm/day. The constraint is the only thing stopping it.
+  \item \textbf{Temperature gets worse.} Both arms are worse than plain slab
+        SPEEDY on every temperature score at both seeds: near-surface T
+        \rmTasAnnPlain\,K for plain against \rmTasAnnRainA\ to
+        \rmTasAnnCzA\,K, and T500 \rmTfivePlain\ against \rmTfiveRainA\ to
+        \rmTfiveCzA\,K. Humidity at 700\,hPa improves at one seed per arm
+        only. So 0 of 5 scores beat plain at both seeds, and both arms fail.
+        column\_zero seed 0 also falls below the precipitation floor
+        (\PratioCzA\% of plain).
+  \item \textbf{The rain arm takes over SPEEDY's rain.} The term makes about
+        90\% of the precipitation and evaporation rises by about 23\%.
+\end{itemize}
+
+My reading: most of what the old term did to temperature came through
+removing water. Once it cannot do that, it no longer has a way to help.
+
+\section{Other AIMIP diagnostics}
+
+\begin{itemize}
+  \item \textbf{Uniform SST warming is damped.} Land near-surface warming at
+        +2\,K: plain \WarmTwoLandPlain\,K, terms \WarmTwoLandCzB\ to
+        \WarmTwoLandRainB\,K (global \WarmTwoGlobPlain\ against
+        \WarmTwoGlobCzA\ to \WarmTwoGlobRainB). A term trained on present-day
+        ERA5 pulls a warmer climate back toward the present.
+  \item \textbf{Land rain under +2\,K} goes from \LandRainTwoPlain\% in plain
+        to \LandRainTwoCzA\% and \LandRainTwoCzB\% with column\_zero.
+        (For the rain arm this diagnostic counts SPEEDY's own rain only, so I
+        leave it out.)
+  \item \textbf{ENSO}, rain correlation with Ni\~no 3.4 in the Ni\~no 3.4
+        box: ERA5 \EnsoEra, plain \EnsoPlain, column\_zero \EnsoCzA\ and
+        \EnsoCzB, rain \EnsoRainA\ and \EnsoRainB.
+  \item \textbf{Plain slab land} on its own fixes the land response from
+        November: land warms \WarmTwoLandPlain\,K under +2\,K (1.54 with
+        prescribed land) and land rain now rises with warming
+        (\LandRainTwoPlain\%, prescribed $-$9.8\%).
+\end{itemize}
+
+\section{Questions}
+
+\begin{enumerate}
+  \item Is this worth taking further, for example a term that corrects
+        temperature only and leaves humidity to SPEEDY, or should the write-up
+        report the water constraint as a negative result?
+  \item For the rain arm, is a term that produces most of the rain
+        acceptable at all, or should its rain be capped?
+\end{enumerate}
+
+\end{document}

@@ -1,0 +1,12 @@
+Hi Dr. Duncan, thanks for the /scr folder!
+
+First step is done: plain SPEEDY with SLIM. SLIM was only wired into the ECHAM physics (and its data starts at T63), so I coupled it to SPEEDY on a jax-gcm branch and regridded the SLIM data to T31. SLIM's bucket and evaporative resistance now set land evaporation, and its soil column sets the land temperature. Water and soil energy close exactly in the tests, and over 1979-2014 the land water budget closes to 0.001 mm/day.
+
+Plain SLIM vs plain slab over the AIMIP runs (1979-2024 and +2K, +4K still running):
+- the bucket behaves: soil water holds at about 118 kg/m2 with no drift
+- the land is drier and warmer: land evaporation 1.12 vs 1.60 mm/day, near-surface T RMSE 3.22 vs 2.63 K. T500, T850 and precipitation are the same or slightly better
+- the land responds more: land warming trend 0.187 vs 0.130 K/decade (ERA5 0.300), and +2.37 vs +2.08 K land warming under +2K
+
+Part of the warm land is calibration: SLIM's resistance map was set for ECHAM, whose surface exchange is faster than SPEEDY's, so it holds evaporation down too hard (scaling it by 0.25 brings the land bias from +4.0 to +3.2 K in a 2-year test). The rest seems to be that the slab kept pulling land temperature back to observations and SLIM doesn't.
+
+The 2-page note and a spreadsheet with all the numbers are attached. One question before I rebuild the training cache for column_zero: should I train on SLIM as is, or calibrate the resistance for SPEEDY first?

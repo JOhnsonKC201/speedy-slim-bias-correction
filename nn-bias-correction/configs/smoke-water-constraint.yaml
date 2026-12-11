@@ -1,0 +1,24 @@
+# Formal smoke for the water-constrained retrain (EXPERIMENT.md smoke block).
+# Never edit after a run: write a new file, get a new hash.
+experiment: nn-bias-correction
+jcm: jax-gcm 3.1.0 (ae59369b), CPU jaxlib 0.10.2
+cache:
+  root: /root/jcm/era5_cache_aimip_slab
+  land_model: slab
+  built_from_era5_of: /root/jcm/era5_cache_aimip
+  years: 1995-2014
+forcing: forcing_aimip_t31_7810_2501.nc
+arms: [column_zero, rain]
+stage1:
+  cmd: >
+    tools/train_offline_multiyear.py --years 2003-2004 --val-years 2010
+    --steps 300 --frame-stride 8 --max-year 2014 --water-constraint {arm}
+    --root {cache.root} --forcing-file {forcing}
+aimip_check:
+  cmd: >
+    tools/run_aimip.py --land-model slab --forcing {forcing}
+    --term {stage1 output} --start 1979-01-01 --end 1979-02-01 --chunk-days 31
+criteria:
+  - fast test suite green on jax-gcm 3.1.0
+  - stage 1 finishes finite with held-out MSE ratio below 1.0 (better than the no-op)
+  - the one-month AIMIP run is finite and its global cap_water_flux is below 0.05 mm/day

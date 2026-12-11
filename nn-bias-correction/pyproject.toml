@@ -1,0 +1,41 @@
+# Not a distributable package -- this file exists so pytest and ruff pick up
+# the settings this code was written against inside jax-gcm, which are not the
+# tool defaults. `jcm` is an ordinary installed dependency here; see README.md.
+
+[tool.pytest.ini_options]
+# Tests are co-located as *_test.py, which is NOT pytest's default pattern.
+# Without this line pytest collects nothing at all.
+python_files = "*_test.py"
+markers = [
+    "slow: marks tests as slow (> 1 min, deselect with '-m \"not slow\"')",
+]
+
+[tool.ruff]
+line-length = 88
+
+[tool.ruff.lint]
+extend-select = ["D"]
+ignore = [
+    "D100", # missing public module docstrings
+    "D101", # missing public class docstrings
+    "D102", # missing public method docstrings
+    "D103", # missing public function docstrings
+    "D104", # missing public package docstrings
+    # One of each mutually-incompatible docstring pair (ruff would
+    # otherwise silently drop one): keep D211 (no blank line before
+    # docstring) and D212 (summary on first line).
+    "D203", # incompatible with D211
+    "D213", # incompatible with D212
+    "D205", # missing blank lines between summary line and description
+    "D400", # first lines missing period
+    "D415", # docstrings missing closing punctuation
+    "D417", # missing argument descriptions
+    "E731",
+]
+
+[tool.ruff.lint.per-file-ignores]
+"*.ipynb" = ["F821", "F811", "E702"]
+# The probes and sweeps have to set the working directory and the XLA
+# environment variables before jax is imported, so their imports cannot all
+# sit at the top of the file.
+"experiments/*.py" = ["E402"]

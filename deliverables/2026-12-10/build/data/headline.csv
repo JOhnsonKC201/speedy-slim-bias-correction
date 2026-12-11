@@ -1,0 +1,11 @@
+run,metric,value
+plain_slab,tas_annual,2.6321176610781603
+plain_slab,tas_DJF,4.037731110555999
+plain_slab,tas_JJA,2.6154212999842485
+plain_slab,ta500,1.5273049529386606
+plain_slab,hus700,1.0995346099520131
+plain_slim,tas_annual,3.2164008398799986
+plain_slim,tas_DJF,4.667646239987297
+plain_slim,tas_JJA,3.2049696150093356
+plain_slim,ta500,1.5037940183037555
+plain_slim,hus700,1.1059618150762618

@@ -1,0 +1,110 @@
+{
+  "column_zero": {
+    "clauses": {
+      "1_precip_below_90pct": true,
+      "2_cap_above_limit": false,
+      "3_fewer_than_3_wins": true
+    },
+    "wins_both_seeds": 0,
+    "falsified": true,
+    "P_ratio": {
+      "0": 0.8863171082062337,
+      "7": 0.9465595536884464
+    },
+    "cap": {
+      "0": 0.022107302991249644,
+      "7": 0.010321890082628933
+    },
+    "wins": {
+      "tas_annual": {
+        "spread": 0.2095939779832663,
+        "gain_s0": -1.0547622934448175,
+        "gain_s7": -0.8451683154615512,
+        "beats_s0": false,
+        "beats_s7": false
+      },
+      "tas_DJF": {
+        "spread": 0.13221889072645787,
+        "gain_s0": -0.8690531028506099,
+        "gain_s7": -1.0012719935770678,
+        "beats_s0": false,
+        "beats_s7": false
+      },
+      "tas_JJA": {
+        "spread": 0.014049272894262277,
+        "gain_s0": -1.0689566879632633,
+        "gain_s7": -1.054907415069001,
+        "beats_s0": false,
+        "beats_s7": false
+      },
+      "ta500": {
+        "spread": 1.2645269159548516,
+        "gain_s0": -2.575229655121775,
+        "gain_s7": -1.310702739166923,
+        "beats_s0": false,
+        "beats_s7": false
+      },
+      "hus700": {
+        "spread": 0.16917848958492343,
+        "gain_s0": 0.14387296435031538,
+        "gain_s7": 0.3130514539352388,
+        "beats_s0": false,
+        "beats_s7": true
+      }
+    }
+  },
+  "rain": {
+    "clauses": {
+      "1_precip_below_90pct": false,
+      "2_cap_above_limit": false,
+      "3_fewer_than_3_wins": true
+    },
+    "wins_both_seeds": 0,
+    "falsified": true,
+    "P_ratio": {
+      "0": 1.2318560221839714,
+      "7": 1.2323234852287552
+    },
+    "cap": {
+      "0": 0.021155032949817073,
+      "7": 0.012370292429758536
+    },
+    "wins": {
+      "tas_annual": {
+        "spread": 0.17666712905196347,
+        "gain_s0": -0.7231953385137864,
+        "gain_s7": -0.8998624675657498,
+        "beats_s0": false,
+        "beats_s7": false
+      },
+      "tas_DJF": {
+        "spread": 0.04253268157146106,
+        "gain_s0": -0.7292278303394975,
+        "gain_s7": -0.7717605119109585,
+        "beats_s0": false,
+        "beats_s7": false
+      },
+      "tas_JJA": {
+        "spread": 0.016444354678712525,
+        "gain_s0": -0.8159493490240495,
+        "gain_s7": -0.832393703702762,
+        "beats_s0": false,
+        "beats_s7": false
+      },
+      "ta500": {
+        "spread": 0.5393722729113182,
+        "gain_s0": -0.8846528093214265,
+        "gain_s7": -1.4240250822327447,
+        "beats_s0": false,
+        "beats_s7": false
+      },
+      "hus700": {
+        "spread": 0.35682410799275555,
+        "gain_s0": 0.39479260955309015,
+        "gain_s7": 0.0379685015603346,
+        "beats_s0": true,
+        "beats_s7": false
+      }
+    }
+  }
+}

@@ -1,0 +1,126 @@
+\documentclass[11pt]{article}
+\usepackage[margin=2.3cm]{geometry}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage[hidelinks]{hyperref}
+\usepackage{parskip}
+\input{numbers.tex}
+\graphicspath{{figures/}}
+
+\title{SPEEDY with the SLIM land: plain runs}
+\author{Johnson K C}
+\date{10 December 2026}
+
+\begin{document}
+\maketitle
+
+Following your 9 December message, this is the first step: plain SPEEDY with
+SLIM's soil-water bucket in place of the slab land's prescribed soil moisture,
+run through the same AIMIP set as before (1979-2024 with observed SST, and
+uniform +2\,K). The column\_zero term has not been retrained yet; there is one
+question at the end that decides how. Every number below is in results.xlsx.
+
+\section{What I built}
+
+SLIM was only wired into the ECHAM physics, and its data starts at T63, so I
+coupled it to SPEEDY on a jax-gcm branch (speedy-slim, local) and regridded
+the SLIM surface data to T31.
+\begin{itemize}
+  \item \textbf{Soil water}: land evaporation comes from SLIM's bucket and
+        evaporative resistance instead of the prescribed soil moisture.
+        SPEEDY's rain and snowfall fill the buckets (snow when the air
+        near the surface is below 0\,$^\circ$C).
+  \item \textbf{Land temperature}: SLIM's 10-layer soil column sets the land
+        skin temperature, solved on SPEEDY's own linearised surface energy
+        balance. The slab's relaxation to observed land climatology is gone.
+  \item \textbf{Checks}: water and soil energy close exactly in the unit tests.
+        Over 1979-2014 the land budget (rain minus land evaporation, runoff
+        and bucket change) closes to \Residual\,mm/day.
+  \item \textbf{Simplification}: SPEEDY's radiation still uses its snow
+        climatology for albedo, not SLIM's snow.
+\end{itemize}
+
+\section{Plain SLIM against plain slab}
+
+\begin{figure}[h]
+  \centering
+  \includegraphics[width=\linewidth]{summary.png}
+  \caption{Left: RMSE of the 1979-2014 mean against ERA5, lower is better.
+  Middle: land near-surface temperature trend. Right: land warming under a
+  uniform +2\,K SST.}
+\end{figure}
+
+\begin{center}
+\begin{tabular}{lrr}
+\toprule
+1979-2014 & plain slab & plain SLIM \\
+\midrule
+RMSE near-surface T, annual / DJF / JJA (K) & \rmTasAnnSlab\ / \rmTasDJFSlab\ / \rmTasJJASlab
+  & \rmTasAnnSlim\ / \rmTasDJFSlim\ / \rmTasJJASlim \\
+RMSE T500, q700 (K, g/kg) & \rmTfiveSlab, \rmQSlab & \rmTfiveSlim, \rmQSlim \\
+global P = E (mm/day) & \PSlab & \PSlim \\
+land P, land E (mm/day) & \LandPSlab, \LandESlab & \LandPSlim, \LandESlim \\
+land 2\,m T trend (K/decade; ERA5 \TrendLandEra) & \TrendLandSlab & \TrendLandSlim \\
+land 2\,m T change under +2\,K SST (K) & \WarmTwoLandSlab & \WarmTwoLandSlim \\
+land rain change under +2\,K SST (\%) & \LandRainTwoSlab & \LandRainTwoSlim \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{itemize}
+  \item \textbf{The bucket behaves.} Land soil water holds at about
+        \SoilWater\,kg/m$^2$ with no drift (\SoilTrend\,kg/m$^2$ per decade),
+        and \Runoff\,mm/day runs off. Snow off the glaciers is steady
+        (\SnowNoGlc\,kg/m$^2$). Snow on SLIM's glacier points keeps piling up,
+        \SnowSink\,mm/day averaged over land.
+  \item \textbf{The land is drier and warmer.} Land evaporation drops from
+        \LandESlab\ to \LandESlim\,mm/day and the near-surface T error grows
+        (RMSE \rmTasAnnSlab\ to \rmTasAnnSlim\,K). The free atmosphere is unchanged
+        or slightly better (T500 \rmTfiveSlab\ to \rmTfiveSlim, T850
+        \rmTeightSlab\ to \rmTeightSlim, precipitation \rmPrSlab\ to
+        \rmPrSlim).
+  \item \textbf{The land climate responds more.} The 1979-2014 land warming
+        trend goes from \TrendLandSlab\ to \TrendLandSlim\,K/decade
+        (ERA5 \TrendLandEra), and under +2\,K the land warms
+        \WarmTwoLandSlim\,K with \LandRainTwoSlim\% more land rain (slab
+        \WarmTwoLandSlab\,K, \LandRainTwoSlab\%).
+        \ifdefined\WarmFourLandSlim Under +4\,K: \WarmFourLandSlim\,K and
+        \LandRainFourSlim\% (slab \WarmFourLandSlab\,K, \LandRainFourSlab\%).
+        \else The +4\,K run is still going and will follow.\fi
+  \item ENSO rain correlation in the Ni\~no 3.4 box is unchanged: ERA5
+        \EnsoEra, slab \EnsoSlab, SLIM \EnsoSlim.
+\end{itemize}
+
+\section{Why the land is warmer}
+
+Part of it is a calibration mismatch. SLIM's evaporative resistance map was
+set for ECHAM, whose surface exchange is several times faster than SPEEDY's,
+so on SPEEDY it holds evaporation down harder. Scaling the resistance down
+recovers part of the gap (2-year runs, 1979-1980, laptop; SLIM with its
+resistance scaled by 1, 0.5 and 0.25):
+
+\begin{center}
+\begin{tabular}{lrrrr}
+\toprule
+1979-1980 & slab & SLIM $\times$1 & $\times$0.5 & $\times$0.25 \\
+\midrule
+land E (mm/day) & \SensESlab & \SensEOne & \SensEHalf & \SensEQuarter \\
+land 2\,m T bias vs ERA5 (K) & \SensBiasSlab & \SensBiasOne & \SensBiasHalf & \SensBiasQuarter \\
+RMSE near-surface T (K) & \SensTasSlab & \SensTasOne & \SensTasHalf & \SensTasQuarter \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The rest seems to be that the slab kept pulling land temperature back to the
+observed climatology, which SLIM does not do, so SPEEDY's own warm land bias
+now shows.
+
+\section{Question}
+
+The term will be retrained on SPEEDY+SLIM (new training cache, column\_zero at
+seeds 0 and 7, same failure criteria as before) and scored against plain SLIM.
+Should I train on SLIM as it is, or first calibrate the evaporative resistance
+for SPEEDY (for example the $\times$0.25 scaling)? The cache only works for the
+land it was built with, so I am holding the rebuild until you say.
+
+\end{document}

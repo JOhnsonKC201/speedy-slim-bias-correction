@@ -1,0 +1,180 @@
+From 9d99f10340eac10d4cff80b9a3575711336b4d8e Mon Sep 17 00:00:00 2001
+From: Johnson K C <Johnsonkc201@gmail.com>
+Date: Thu, 10 Dec 2026 01:21:27 -0500
+Subject: [PATCH 2/2] feat: regrid the mirror's SLIM dataset to coarser
+ Gaussian grids
+
+make_slim_gaussian builds slim.nc on any Gaussian grid (T31 for SPEEDY)
+from the mirror's T63 file: land-weighted exact-overlap conservative
+means, glacier by majority of the SLIM land, nearest fill for cells
+without SLIM land. At T31 the land means of bucketdepth, evap_res and
+roughness match T63 within 0.02 percent.
+---
+ jcm/data/mirror/make_slim_gaussian.py      | 105 +++++++++++++++++++++
+ jcm/data/mirror/make_slim_gaussian_test.py |  42 +++++++++
+ 2 files changed, 147 insertions(+)
+ create mode 100644 jcm/data/mirror/make_slim_gaussian.py
+ create mode 100644 jcm/data/mirror/make_slim_gaussian_test.py
+
+diff --git a/jcm/data/mirror/make_slim_gaussian.py b/jcm/data/mirror/make_slim_gaussian.py
+new file mode 100644
+index 00000000..fcfd42e0
+--- /dev/null
++++ b/jcm/data/mirror/make_slim_gaussian.py
+@@ -0,0 +1,105 @@
++"""Regrid the mirror's SLIM surface properties to a coarser Gaussian grid.
++
++The mirror publishes SLIM's surface dataset on T63 and finer grids
++(``bundles/<grid>/slim.nc``). SPEEDY runs at T31 (48 Gaussian latitudes);
++this makes the same dataset there from the T63 one:
++
++* every monthly field is the land-weighted conservative mean over the T63
++  cells a target cell overlaps, weighted by the T63 ``slim_land_fraction``
++  (exact overlap areas, :func:`jcm.data.regridding.conservative_overlap`);
++* ``glc_mask`` is 1 where glacier holds most of the target cell's SLIM land;
++* a target cell with no SLIM land under it takes the nearest cell that has
++  some (great circle, :func:`jcm.data.regridding.fill_nearest`), as the T63
++  file does for its own cells;
++* ``slim_land_fraction`` is the target cell's SLIM land fraction.
++
++Usage::
++
++    python -m jcm.data.mirror.make_slim_gaussian --nlat 48 --out slim_t31.nc
++"""
++
++from __future__ import annotations
++
++import argparse
++from datetime import date
++
++import numpy as np
++import xarray as xr
++
++from jcm.data.regridding import conservative_overlap, fill_nearest, gaussian_latlon
++from jcm.physics.surface.slim.properties import MONTHLY_FIELDS
++
++#: A target cell with less SLIM land than this fraction counts as having none.
++MIN_LAND_FRACTION = 1e-6
++
++
++def _land_weighted(field, weight, src_lat, src_lon, lat, lon):
++    """Conservative mean of ``field`` weighted by ``weight``; NaN where no weight."""
++    num = conservative_overlap(field * weight, src_lat, src_lon, lat, lon)
++    den = conservative_overlap(weight, src_lat, src_lon, lat, lon)
++    return np.where(den > MIN_LAND_FRACTION, num / np.where(den > 0, den, 1.0), np.nan), den
++
++
++def regrid_slim(src: xr.Dataset, nlat: int) -> xr.Dataset:
++    """Return ``src`` (a mirror ``slim.nc``) regridded to ``nlat`` Gaussian latitudes."""
++    src = src.sortby("lat")
++    src_lat, src_lon = src["lat"].values, src["lon"].values
++    lat, lon = gaussian_latlon(nlat)
++    weight = src["slim_land_fraction"].values.astype(np.float64)
++
++    out = {}
++    land_fraction = None
++    for name in MONTHLY_FIELDS:
++        values = src[name].values.astype(np.float64)              # (time, lat, lon)
++        mean, den = _land_weighted(values, weight, src_lat, src_lon, lat, lon)
++        out[name] = (("time", "lat", "lon"), fill_nearest(mean, lat, lon).astype(np.float32))
++        land_fraction = den
++    glacier, _ = _land_weighted(src["glc_mask"].values.astype(np.float64)[None], weight,
++                                src_lat, src_lon, lat, lon)
++    glacier = fill_nearest(glacier, lat, lon)[0]
++    out["glc_mask"] = (("lat", "lon"), (glacier > 0.5).astype(np.float32))
++    out["slim_land_fraction"] = (("lat", "lon"), land_fraction.astype(np.float32))
++
++    ds = xr.Dataset(out, coords={"time": src["time"].values, "lat": lat, "lon": lon})
++    ds.attrs = {
++        "title": f"SLIM (SimpleLand) surface properties on {nlat} Gaussian latitudes",
++        "Conventions": "CF-1.8",
++        "source": src.attrs.get("source", ""),
++        "provenance": (
++            f"created {date.today().isoformat()} by jcm.data.mirror.make_slim_gaussian "
++            f"from the mirror's T63 slim.nc ({src.attrs.get('provenance', '')[:80]}...); "
++            "monthly fields: land-weighted exact-overlap conservative mean (weight: the "
++            "T63 slim_land_fraction); glc_mask: glacier on more than half of the SLIM "
++            "land; cells without SLIM land: nearest cell with some (great circle)."),
++    }
++    return ds
++
++
++def land_mean(ds: xr.Dataset, name: str) -> float:
++    """Area- and SLIM-land-weighted annual mean of ``name``."""
++    w = np.cos(np.deg2rad(ds["lat"].values))[:, None] * ds["slim_land_fraction"].values
++    field = ds[name].mean("time") if "time" in ds[name].dims else ds[name]
++    return float((field.values * w).sum() / w.sum())
++
++
++def main(argv=None):
++    """Regrid the mirror's T63 SLIM dataset and report the land means."""
++    from jcm.data.remote import bundle_file
++
++    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
++    parser.add_argument("--nlat", type=int, default=48)
++    parser.add_argument("--src", default=None, help="T63 slim.nc (default: the mirror's)")
++    parser.add_argument("--out", required=True)
++    args = parser.parse_args(argv)
++    src = xr.open_dataset(args.src or bundle_file("t63", "slim.nc"))
++    ds = regrid_slim(src, args.nlat)
++    ds.to_netcdf(args.out)
++    for name in ("bucketdepth", "evap_res", "roughness", "soil_tk_1d", "soil_cv_1d"):
++        a, b = land_mean(src, name), land_mean(ds, name)
++        print(f"{name:12s} T63 {a:12.4g}  target {b:12.4g}  ratio {b / a:.4f}")
++    print(f"glacier land share T63 {land_mean(src, 'glc_mask'):.4f} "
++          f"target {land_mean(ds, 'glc_mask'):.4f}")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/jcm/data/mirror/make_slim_gaussian_test.py b/jcm/data/mirror/make_slim_gaussian_test.py
+new file mode 100644
+index 00000000..2c7e172a
+--- /dev/null
++++ b/jcm/data/mirror/make_slim_gaussian_test.py
+@@ -0,0 +1,42 @@
++"""The SLIM coarsening keeps land means, fills land-free cells and reads back."""
++
++import numpy as np
++import xarray as xr
++
++from jcm.data.mirror.make_slim_gaussian import land_mean, regrid_slim
++from jcm.data.regridding import gaussian_latlon
++from jcm.physics.surface.slim.properties import MONTHLY_FIELDS, read_slim_properties
++
++
++def _source(nlat=32):
++    lat, lon = gaussian_latlon(nlat)
++    times = np.array([np.datetime64(f"2000-{m:02d}-01") for m in range(1, 13)])
++    land = (np.abs(lat)[:, None] < 50) & (lon[None, :] < 180)   # one continent
++    rng = np.random.default_rng(0)
++    data = {name: (("time", "lat", "lon"),
++                   (1.0 + rng.random((12, nlat, 2 * nlat))).astype(np.float32))
++            for name in MONTHLY_FIELDS}
++    data["glc_mask"] = (("lat", "lon"), (lat[:, None] > 40) * land.astype(np.float32))
++    data["slim_land_fraction"] = (("lat", "lon"), land.astype(np.float32))
++    return xr.Dataset(data, coords={"time": times, "lat": lat, "lon": lon})
++
++
++def test_land_means_are_kept_and_every_cell_is_filled():
++    src = _source()
++    out = regrid_slim(src, 16)
++    assert out.sizes == {"time": 12, "lat": 16, "lon": 32}
++    for name in MONTHLY_FIELDS:
++        assert np.isfinite(out[name]).all()
++        np.testing.assert_allclose(land_mean(out, name), land_mean(src, name), rtol=2e-3)
++    assert set(np.unique(out["glc_mask"].values)) <= {0.0, 1.0}
++    # The SLIM land area is conserved.
++    w = lambda ds: np.cos(np.deg2rad(ds.lat.values))[:, None]
++    area = lambda ds: float((ds.slim_land_fraction.values * w(ds)).sum() / w(ds).sum()
++                            / ds.sizes["lon"])
++    np.testing.assert_allclose(area(out), area(src), rtol=2e-3)
++
++
++def test_output_reads_as_slim_properties():
++    out = regrid_slim(_source(), 16)
++    props = read_slim_properties(out, out.lat.values, out.lon.values)
++    assert set(props) == set(MONTHLY_FIELDS) | {"glc_mask"}
+-- 
+2.53.0.windows.2
+

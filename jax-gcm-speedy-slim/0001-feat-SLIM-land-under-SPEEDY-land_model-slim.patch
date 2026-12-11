@@ -1,0 +1,743 @@
+From 21891be9e5bf5b5067d9eee749657e18cdf18abe Mon Sep 17 00:00:00 2001
+From: Johnson K C <Johnsonkc201@gmail.com>
+Date: Thu, 10 Dec 2026 01:21:27 -0500
+Subject: [PATCH 1/2] feat: SLIM land under SPEEDY (land_model="slim")
+
+SpeedySurfaceFlux and speedy_physics accept land_model="slim". The land
+tile then takes its evaporation from SLIM's soil-water and snow buckets
+(bucket beta, evaporative resistance, evaporation cap) instead of the
+prescribed soilw_am, and its skin is SLIM's top soil layer, closed
+against the eliminated ten-layer soil column instead of stl_am. Melt,
+the downward sweep, soil phase change and the bucket update follow in
+SLIM's order; the buckets take this step's land evaporation and
+SPEEDY's convective plus large-scale precipitation, split into snow
+where the land near-surface air is below the melting point.
+
+The carry lives in the diagnostics key slim_land on SPEEDY's (ix, il)
+grid and is seeded from the forcing on a cold start. Prescribed and
+slab paths are unchanged. Documented simplifications: SPEEDY's albedo
+keeps snowc_am, sublimation is charged at alhc, and the atmosphere
+never released the fusion heat its snow melts with.
+
+Tests: land water closes to 1e-9 kg/m2 and soil enthalpy to 1e-9
+relative per step (float64), dry-bucket shutoff, evaporation cap,
+rain/snow split, cold-start seeding, a 3-day T21 SPEEDY run.
+---
+ jcm/physics/speedy/speedy_terms.py           |  85 ++++++--
+ jcm/physics/surface/speedy_slim_land.py      | 215 +++++++++++++++++++
+ jcm/physics/surface/speedy_slim_land_test.py | 177 +++++++++++++++
+ jcm/physics/surface/speedy_surface_flux.py   |  89 +++++++-
+ 4 files changed, 549 insertions(+), 17 deletions(-)
+ create mode 100644 jcm/physics/surface/speedy_slim_land.py
+ create mode 100644 jcm/physics/surface/speedy_slim_land_test.py
+
+diff --git a/jcm/physics/speedy/speedy_terms.py b/jcm/physics/speedy/speedy_terms.py
+index 1c8a27bd..e77dab33 100644
+--- a/jcm/physics/speedy/speedy_terms.py
++++ b/jcm/physics/speedy/speedy_terms.py
+@@ -52,6 +52,10 @@ from jcm.terrain import TerrainData
+ #: Units and descriptions of every diagnostic the SPEEDY terms publish.
+ SPEEDY_UNITS_TABLE_CSV_PATH = resources.files('jcm.physics.speedy') / 'units_table.csv'
+ 
++#: The lands :class:`SpeedySurfaceFlux` runs: the prescribed climatology,
++#: SPEEDY's slab, or SLIM (:mod:`jcm.physics.surface.speedy_slim_land`).
++SPEEDY_LAND_MODELS = ("prescribed", "slab", "slim")
++
+ _KG_PER_KG_TO_G_PER_KG = 1000.0
+ 
+ 
+@@ -581,6 +585,7 @@ class SpeedySurfaceFlux(SpeedyTermBase):
+         prescribed_fluxes: bool = False,
+         land_model: str = "slab",
+         land_params: LandModelParameters | None = None,
++        slim_params=None,
+     ):
+         """Initialize SpeedySurfaceFlux.
+ 
+@@ -600,8 +605,15 @@ class SpeedySurfaceFlux(SpeedyTermBase):
+                 only place the choice is made: :func:`speedy_physics` and the
+                 ``speedy`` Hydra presets pass nothing and inherit it, so the
+                 Python and CLI doors cannot differ. See
+-                docs/source/design/speedy_retune.md.
++                docs/source/design/speedy_retune.md. ``"slim"`` runs the
++                SLIM land (:mod:`jcm.physics.surface.speedy_slim_land`): a
++                soil-water and a snow bucket set the land evaporation in
++                place of ``soilw_am``, and SLIM's soil temperature column
++                takes the surface energy balance in place of ``stl_am``. It
++                needs ``ForcingData.slim_properties`` on the model grid.
+             land_params: The slab land's parameters (read only by ``"slab"``).
++            slim_params: SLIM's :class:`~jcm.physics.surface.slim.slim_land.
++                SlimParameters` (read only by ``"slim"``).
+ 
+         """
+         super().__init__()
+@@ -614,11 +626,20 @@ class SpeedySurfaceFlux(SpeedyTermBase):
+             mod_radcon_params or ModRadConParameters.default()
+         )
+         self.prescribed_fluxes = prescribed_fluxes
+-        if land_model not in ("prescribed", "slab"):
++        if land_model not in SPEEDY_LAND_MODELS:
+             raise ValueError(
+-                f"SpeedySurfaceFlux land_model must be 'prescribed' or 'slab', got {land_model!r}")
++                f"SpeedySurfaceFlux land_model must be one of {SPEEDY_LAND_MODELS}, "
++                f"got {land_model!r}")
++        if land_model == "slim" and prescribed_fluxes:
++            raise ValueError("land_model='slim' computes its own land fluxes; it cannot "
++                             "run with prescribed_fluxes=True")
+         self.land_model = land_model
+         self.land_params = nnx.Param(land_params or LandModelParameters.default())
++        if land_model == "slim":
++            from jcm.physics.surface.slim.slim_land import SlimParameters, check_albedo_mode
++            slim_params = slim_params or SlimParameters.default()
++            check_albedo_mode(slim_params)
++            self.slim_params = nnx.Param(slim_params)
+ 
+     def stable_time_step_minutes(self, coords) -> float | None:
+         """Forward-Euler stability limit of the explicit surface drag.
+@@ -653,8 +674,17 @@ class SpeedySurfaceFlux(SpeedyTermBase):
+         prescribed-flux code path, not the ``None`` fallback. Fill the four
+         fields with zero maps sized off an always-present forcing leaf so
+         the abstract trace matches a live step; the real run's validation
+-        lives in :meth:`validate_forcing`.
++        lives in :meth:`validate_forcing`. Under the SLIM land the probe gets
++        placeholder SLIM properties, so it traces the SLIM path.
+         """
++        if self.land_model == "slim":
++            if forcing.slim_properties is not None:
++                return forcing
++            from jcm.physics.surface.slim.properties import MONTHLY_FIELDS
++            shape = jnp.shape(forcing.stl_am)
++            props = {name: jnp.ones(shape) for name in MONTHLY_FIELDS}
++            props["glc_mask"] = jnp.zeros(shape)
++            return forcing.copy(slim_properties=props)
+         if not self.prescribed_fluxes:
+             return forcing
+         zeros = jnp.zeros_like(forcing.stl_am)
+@@ -671,8 +701,13 @@ class SpeedySurfaceFlux(SpeedyTermBase):
+ 
+     def validate_forcing(self, forcing, run_window=None):
+         """Fail loudly at run start if forced mode lacks its forcing fields
+-        or a date-aligned archive does not cover the run window.
++        or a date-aligned archive does not cover the run window, or the SLIM
++        land has no surface properties.
+         """
++        if self.land_model == "slim" and forcing is not None \
++                and forcing.slim_properties is None:
++            from jcm.physics.surface.slim.slim_term import MISSING_PROPERTIES_MESSAGE
++            raise ValueError(MISSING_PROPERTIES_MESSAGE)
+         if not self.prescribed_fluxes:
+             return
+         check_prescribed_flux_forcing(
+@@ -713,11 +748,31 @@ class SpeedySurfaceFlux(SpeedyTermBase):
+                 stress_v=_prescribed("prescribed_stress_v"),
+             )
+             routine = functools.partial(routine, prescribed=prescribed)
+-        tend, data, by_type = _call_legacy_speedy(
+-            routine, state, data, params, forcing_2d, terrain,
+-        )
++        if self.land_model == "slim":
++            from jcm.physics.surface.slim.slim_term import SLIM_LAND_KEY, SlimLandData
++            from jcm.physics.surface.speedy_surface_flux import (
++                get_surface_fluxes_by_type_slim,
++            )
++            # An absent carry (the shape probe, a cold start) is unset and is
++            # seeded from the forcing on this step.
++            carry = diagnostics.get(SLIM_LAND_KEY)
++            if carry is None:
++                carry = SlimLandData.zeros(self._nodal_shape)
++            tend, data, by_type, slim_new = _call_legacy_speedy(
++                functools.partial(get_surface_fluxes_by_type_slim,
++                                  slim_data=carry,
++                                  slim_params=self.slim_params.get_value()),
++                state, data, params, forcing_2d, terrain,
++            )
++        else:
++            tend, data, by_type = _call_legacy_speedy(
++                routine, state, data, params, forcing_2d, terrain,
++            )
++            slim_new = None
+ 
+         diagnostics = _diagnostics_from_data(diagnostics, data)
++        if slim_new is not None:
++            diagnostics[SLIM_LAND_KEY] = slim_new
+         diagnostics[SURFACE_EXCHANGE_KEY] = self._publish_surface_exchange(
+             state, data, by_type, terrain.fmask)
+         return tend, diagnostics
+@@ -905,7 +960,8 @@ class SpeedyVerticalDiffusion(SpeedyTermBase):
+ 
+ def speedy_physics(parameters: Parameters | None = None, checkpoint_terms: bool = True,
+                    diagnose_omega: bool = False, land_model: str | None = None,
+-                   land_params: LandModelParameters | None = None):
++                   land_params: LandModelParameters | None = None,
++                   slim_params=None):
+     """Create a ComposablePhysics with the standard SPEEDY term ordering.
+ 
+     Args:
+@@ -917,11 +973,13 @@ def speedy_physics(parameters: Parameters | None = None, checkpoint_terms: bool
+             ``DinosaurDycore(compute_omega=True)`` (Model construction
+             fails with a pointed error otherwise; the CLI enables the
+             provider automatically).
+-        land_model: ``"slab"`` (SPEEDY's slab land) or ``"prescribed"`` (the
+-            land temperature is the climatology). ``None`` takes
+-            :class:`SpeedySurfaceFlux`'s default, the slab, which is also
+-            what the ``speedy`` Hydra preset runs.
++        land_model: ``"slab"`` (SPEEDY's slab land), ``"prescribed"`` (the
++            land temperature is the climatology) or ``"slim"`` (SLIM's
++            buckets and soil column; needs ``ForcingData.slim_properties``).
++            ``None`` takes :class:`SpeedySurfaceFlux`'s default, the slab,
++            which is also what the ``speedy`` Hydra preset runs.
+         land_params: The slab land's parameters (``"slab"`` only).
++        slim_params: SLIM's parameters (``"slim"`` only).
+ 
+     Returns:
+         A ComposablePhysics instance with all SPEEDY terms.
+@@ -958,6 +1016,7 @@ def speedy_physics(parameters: Parameters | None = None, checkpoint_terms: bool
+                 # one place it is made (the Hydra presets rely on it too).
+                 **({} if land_model is None else {"land_model": land_model}),
+                 land_params=land_params,
++                slim_params=slim_params,
+             ),
+             SpeedyUpwardLongwaveRadiation(mod_radcon_params=p.mod_radcon),
+             SpeedyVerticalDiffusion(vdiff_params=p.vertical_diffusion),
+diff --git a/jcm/physics/surface/speedy_slim_land.py b/jcm/physics/surface/speedy_slim_land.py
+new file mode 100644
+index 00000000..40792f00
+--- /dev/null
++++ b/jcm/physics/surface/speedy_slim_land.py
+@@ -0,0 +1,215 @@
++"""SLIM land under SPEEDY's explicit surface flux (``land_model="slim"``).
++
++SPEEDY prescribes two things over land: the soil wetness ``soilw_am`` that
++limits evaporation, and the land temperature ``stl_am`` the skin is tied to
++(its slab land only adds a relaxed anomaly to that climatology). With
++``land_model="slim"`` both come from SLIM instead (:mod:`jcm.physics.surface.
++slim.slim_land`): a soil-water bucket and a snow bucket set the evaporation,
++and SLIM's ten-layer soil temperature column, whose top layer is the land
++skin, takes the surface energy balance.
++
++The ECHAM hosts solve SLIM's top layer implicitly with the lowest model level
++(``tte_tke.matrix_solver.couple_surface_tiles``). SPEEDY's fluxes are
++explicit, so here the top layer closes the same balance SPEEDY's own skin
++step does (one Newton step, fluxes linear in the skin temperature), with the
++soil column below as SLIM's eliminated capacity ``den`` and flux ``num``
++(:func:`~jcm.physics.surface.slim.slim_land.eliminate_soil_column`)::
++
++    (den + D) dT1 = num + F0 - melt,   D = 4 esbc T1^3 + chl rho|U| (cp + alhc f dqsat/dT)
++
++with ``F0`` the net surface flux at the step-start skin temperature and ``f``
++SLIM's humidity factor (bucket beta and evaporative resistance). Melt, the
++downward sweep and the soil phase change follow in SLIM's order, and the
++buckets take this step's land evaporation and SPEEDY's precipitation, which
++convection and large-scale condensation have already produced when the
++surface flux runs.
++
++Choices this port makes, each a difference from the ECHAM host:
++
++* SPEEDY has no ice phase, so the precipitation reaching the land is split
++  into snow where the land's near-surface air is below the melting point
++  (:data:`SNOW_AIR_TEMPERATURE`). The atmosphere never released the latent
++  heat of fusion of that snow, so its melt on land is not paid back to the
++  atmosphere; the land energy budget itself closes.
++* Snow sublimation is charged at SPEEDY's latent heat of vaporisation, the
++  only one SPEEDY's moisture budget knows.
++* The radiation keeps SPEEDY's land albedo (prescribed snow cover
++  ``snowc_am``); SLIM's snow does not yet feed the albedo.
++* SPEEDY's daytime skin offset (``ctday``) is not applied: SLIM's 1.75 cm top
++  layer is the skin.
++"""
++
++from __future__ import annotations
++
++import math
++from typing import NamedTuple
++
++import jax.numpy as jnp
++
++import jcm.constants as c
++from jcm.forcing import ForcingData
++from jcm.physics.clouds.speedy_humidity import get_qsat
++from jcm.physics.speedy.physical_constants import alhc
++from jcm.physics.surface.slim import slim_land
++from jcm.physics.surface.slim.slim_land import SlimParameters
++from jcm.physics.surface.slim.slim_term import (
++    SLIM_LAND_KEY, SlimLandData, column_properties, resolve_state,
++)
++
++__all__ = [
++    "SLIM_LAND_KEY",
++    "SNOW_AIR_TEMPERATURE",
++    "SlimLandStep",
++    "slim_land_fluxes",
++    "slim_state_2d",
++]
++
++#: Near-surface air temperature [K] below which SPEEDY's precipitation reaches
++#: the land as snow.
++SNOW_AIR_TEMPERATURE = c.tmelt
++
++#: SPEEDY's water units: g per kg (humidity) and g m-2 s-1 (fluxes).
++_G_PER_KG = 1000.0
++
++
++class SlimLandStep(NamedTuple):
++    """The land tile's fluxes from SLIM, all ``(ix, il)``.
++
++    Fluxes follow :class:`~jcm.physics.surface.speedy_surface_flux.
++    SurfaceTypeFluxes` (SPEEDY units and signs); ``tskin`` is the top soil
++    layer after the step and ``data`` the new carry.
++    """
++
++    shf: jnp.ndarray
++    evap: jnp.ndarray
++    rlus: jnp.ndarray
++    hfluxn: jnp.ndarray
++    tskin: jnp.ndarray
++    data: SlimLandData
++
++
++def slim_state_2d(data: SlimLandData, forcing: ForcingData, nodal_shape,
++                  params: SlimParameters):
++    """Return SLIM's properties and the carried state on SPEEDY's ``(ix, il)`` grid.
++
++    ``column_properties`` and ``resolve_state`` work on flattened columns; the
++    state is seeded from the forcing where it is unset (a cold start).
++    """
++    ncols = math.prod(nodal_shape)
++    props = column_properties(forcing, ncols, params)
++    flat = data.copy(**{
++        name: getattr(data, name).reshape(getattr(data, name).shape[:-2] + (ncols,))
++        for name in ("soil_temperature", "soil_ice", "water", "snow")})
++    flat = resolve_state(flat, forcing, props, ncols, params)
++    unflat = lambda x: x.reshape(x.shape[:-1] + tuple(nodal_shape))
++    state = data.copy(
++        soil_temperature=unflat(flat.soil_temperature), soil_ice=unflat(flat.soil_ice),
++        water=unflat(flat.water), snow=unflat(flat.snow))
++    return {name: unflat(value) for name, value in props.items()}, state
++
++
++def slim_land_fluxes(*, rsds_net, rlds, t_air, q_air, t0, psa, rho_wind, chl,
++                     esbc, precipitation, data: SlimLandData, forcing: ForcingData,
++                     params: SlimParameters, dt, stability):
++    """One step of the SLIM land under SPEEDY's surface flux.
++
++    Args:
++        rsds_net: absorbed shortwave at the land surface [W/m2].
++        rlds: absorbed downward longwave [W/m2].
++        t_air: land near-surface air temperature [K].
++        q_air: land near-surface specific humidity [g/kg].
++        t0: merged near-surface air temperature the density used [K].
++        psa: normalised surface pressure.
++        rho_wind: neutral density times wind speed [kg m-2 s-1].
++        chl: SPEEDY's land heat and moisture exchange coefficient.
++        esbc: surface emissivity times Stefan-Boltzmann.
++        precipitation: SPEEDY's surface precipitation [g m-2 s-1].
++        data: the carried SLIM state, ``(ix, il)`` per field (soil fields
++            ``(NSOIL, ix, il)``); unset columns are seeded from ``forcing``.
++        forcing: this step's forcing with ``slim_properties``.
++        params: SLIM's constants.
++        dt: physics step [s].
++        stability: callable ``tskin -> factor`` applying SPEEDY's stability
++            correction to ``rho_wind`` at a skin temperature.
++
++    Returns:
++        :class:`SlimLandStep`.
++
++    """
++    nodal_shape = jnp.shape(t_air)
++    props, state = slim_state_2d(data, forcing, nodal_shape, params)
++    glacier = props["glc_mask"]
++    t_soil = state.soil_temperature
++    t1 = t_soil[0]
++
++    # Exchange with the step-start skin; C_h|U| for SLIM's resistance form.
++    rho_wind_s = rho_wind * stability(t1)
++    rho = c.p0 * psa / (c.rd * t0)
++    exchange_velocity = chl * rho_wind_s / rho
++
++    beta = slim_land.bucket_beta(state.water, props["bucketdepth"], params)
++    snow_on = slim_land.snow_indicator(state.snow, glacier, params)
++    factor = slim_land.evaporation_factor(
++        beta, snow_on, exchange_velocity, props["evap_res"], params)
++    qsat_skin = get_qsat(t1, psa, 1.0)
++    potential = chl * rho_wind_s * (qsat_skin - q_air) / _G_PER_KG
++    available = jnp.where(glacier > 0.5, jnp.inf, state.water + state.snow)
++    factor = slim_land.cap_evaporation_factor(factor, potential, available, dt)
++
++    # Fluxes at the step-start skin (SPEEDY units: evaporation g m-2 s-1).
++    chlcp = chl * c.cpd
++    shf = chlcp * rho_wind_s * (t1 - t_air)
++    evap = chl * rho_wind_s * factor * (qsat_skin - q_air)
++    t13 = t1 ** 3
++    drls = 4.0 * esbc * t13
++    rlus = esbc * t13 * t1
++    hfluxn0 = rsds_net + rlds - (rlus + shf + alhc * evap)
++
++    # Top-layer balance against the eliminated soil column.
++    z, dz, zh, max_water = slim_land.soil_layer_geometry(params)
++    _, cv, tkh = slim_land.soil_thermal_properties(
++        props["soil_tk_1d"], props["soil_cv_1d"], props["glc_tk_1d"],
++        props["glc_cv_1d"], glacier, z, zh)
++    den, num, e, f = slim_land.eliminate_soil_column(t_soil, cv, tkh, z, dz, dt)
++    dqsat = get_qsat(t1 + 1.0, psa, 1.0) - qsat_skin
++    d_atm = drls + chl * rho_wind_s * (c.cpd + alhc * factor * dqsat)
++    capacity = den + d_atm
++    dt1 = (num + hfluxn0) / capacity
++    melt_heat = slim_land.melt_energy(t1 + dt1, capacity, state.snow, glacier, dt, params)
++    dt1 = dt1 - melt_heat / capacity
++
++    t_soil = slim_land.complete_soil_column(t_soil, dt1, e, f)
++    t_soil, soil_ice, phase_heat = slim_land.phase_change(
++        t_soil, state.soil_ice, cv, dz, max_water, dt)
++
++    shf = shf + chlcp * rho_wind_s * dt1
++    evap = evap + chl * rho_wind_s * factor * dqsat * dt1
++    rlus = rlus + drls * dt1
++    hfluxn = rsds_net + rlds - (rlus + shf + alhc * evap)
++
++    # Buckets: SPEEDY's precipitation split by the near-surface air.
++    precip = precipitation / _G_PER_KG
++    is_snow = t_air < SNOW_AIR_TEMPERATURE
++    rain = jnp.where(is_snow, 0.0, precip)
++    snowfall = jnp.where(is_snow, precip, 0.0)
++    melt = melt_heat / c.alhf
++    evaporation = evap / _G_PER_KG
++    buckets = slim_land.update_buckets(
++        state.water, state.snow, rain, snowfall, melt, evaporation,
++        props["bucketdepth"], glacier, dt, params)
++
++    new = state.copy(
++        soil_temperature=t_soil, soil_ice=soil_ice,
++        water=buckets["water"], snow=buckets["snow"],
++        beta=beta, evaporation_factor=factor, evaporation=evaporation,
++        snow_evaporation=buckets["snow_evaporation"],
++        water_evaporation=buckets["water_evaporation"],
++        rain=rain, snowfall=snowfall, snow_melt=melt, melt_heat_flux=melt_heat,
++        runoff=buckets["runoff"], glacier_supply=buckets["glacier_supply"],
++        phase_change_heat_flux=phase_heat,
++        soil_heat_flux=hfluxn - melt_heat - cv[0] * dz[0] * dt1 / dt,
++        bucket_capacity=props["bucketdepth"],
++        roughness_length_momentum=params.momentum_roughness_fraction * props["roughness"],
++    )
++    return SlimLandStep(shf=shf, evap=evap, rlus=rlus, hfluxn=hfluxn,
++                        tskin=t_soil[0], data=new)
+diff --git a/jcm/physics/surface/speedy_slim_land_test.py b/jcm/physics/surface/speedy_slim_land_test.py
+new file mode 100644
+index 00000000..d172d192
+--- /dev/null
++++ b/jcm/physics/surface/speedy_slim_land_test.py
+@@ -0,0 +1,177 @@
++"""The SLIM land under SPEEDY's surface flux: budgets, limits and a model run."""
++
++from __future__ import annotations
++
++import jax
++import jax.numpy as jnp
++import numpy as np
++import pytest
++
++import jcm.constants as c
++from jcm.forcing import ForcingData, default_forcing
++from jcm.physics.surface.slim import SLIM_LAND_KEY, SlimLandData, SlimParameters
++from jcm.physics.surface.slim import slim_land
++from jcm.physics.surface.slim.slim_term_test import uniform_properties
++from jcm.physics.surface.speedy_slim_land import slim_land_fluxes
++
++SHAPE = (4, 3)
++DT = 1800.0
++
++
++def _forcing(**prop_overrides):
++    return ForcingData.zeros(SHAPE).copy(
++        stl_am=jnp.full(SHAPE, 285.0), soilw_am=jnp.full(SHAPE, 0.5),
++        snowc_am=jnp.zeros(SHAPE),
++        slim_properties=uniform_properties(SHAPE, **prop_overrides))
++
++
++def _step(data=None, forcing=None, t_air=283.0, q_air=6.0, precipitation=0.05,
++          rsds_net=400.0, params=None):
++    forcing = forcing if forcing is not None else _forcing()
++    full = lambda v: jnp.full(SHAPE, float(v))
++    return slim_land_fluxes(
++        rsds_net=full(rsds_net), rlds=full(300.0), t_air=full(t_air), q_air=full(q_air),
++        t0=full(t_air), psa=full(1.0), rho_wind=full(1.2 * 5.0), chl=1.2e-3,
++        esbc=0.98 * 5.67e-8, precipitation=full(precipitation),
++        data=data if data is not None else SlimLandData.zeros(SHAPE),
++        forcing=forcing, params=params or SlimParameters.default(), dt=DT,
++        stability=lambda tskin: jnp.ones_like(tskin))
++
++
++def _seeded(**fields):
++    """A SLIM state seeded from the forcing, with ``fields`` replaced."""
++    from jcm.physics.surface.speedy_slim_land import slim_state_2d
++    _, state = slim_state_2d(SlimLandData.zeros(SHAPE), _forcing(), SHAPE,
++                             SlimParameters.default())
++    return state.copy(**{k: jnp.full(SHAPE, float(v)) if np.ndim(v) == 0 else v
++                         for k, v in fields.items()})
++
++
++def _soil_energy(t_soil, ice):
++    """Column enthalpy relative to all-liquid water [J/m2]."""
++    params = SlimParameters.default()
++    z, dz, zh, _ = slim_land.soil_layer_geometry(params)
++    props = uniform_properties(SHAPE)
++    _, cv, _ = slim_land.soil_thermal_properties(
++        props["soil_tk_1d"], props["soil_cv_1d"], props["glc_tk_1d"], props["glc_cv_1d"],
++        props["glc_mask"], z, zh)
++    return jnp.sum(cv * dz[:, None, None] * t_soil - c.alhf * ice, axis=0)
++
++
++class TestBudgets:
++
++    @pytest.mark.parametrize("t_air,water,snow", [
++        (283.0, 80.0, 0.0),     # warm, wet bucket
++        (283.0, 2.0, 0.0),      # nearly dry bucket
++        (268.0, 60.0, 30.0),    # snow on cold ground, snowfall
++        (276.0, 60.0, 5.0),     # snow melting
++    ])
++    def test_land_water_closes(self, t_air, water, snow):
++        with jax.enable_x64(True):
++            state = _seeded(water=water, snow=snow)
++            out = _step(state, t_air=t_air).data
++            d_store = (out.water - state.water) + (out.snow - state.snow)
++            net = (out.rain + out.snowfall - out.evaporation - out.runoff
++                   + out.glacier_supply) * DT
++            assert d_store.dtype == jnp.float64
++            np.testing.assert_allclose(d_store, net, atol=1e-9)
++
++    @pytest.mark.parametrize("t_air,snow,t_soil", [
++        (283.0, 0.0, 285.0), (268.0, 30.0, 270.0), (278.0, 40.0, 273.5),
++        (262.0, 0.0, 271.0),
++    ])
++    def test_soil_energy_closes(self, t_air, snow, t_soil):
++        """Net surface flux into the land = soil enthalpy change + snow melt."""
++        with jax.enable_x64(True):
++            state = _seeded(snow=snow)
++            t_start = jnp.full((slim_land.NSOIL,) + SHAPE, t_soil)
++            state = state.copy(
++                soil_temperature=t_start,
++                soil_ice=slim_land.seed_soil_ice(
++                    t_start, slim_land.soil_layer_geometry(SlimParameters.default())[3]))
++            step = _step(state, t_air=t_air)
++            d_energy = (_soil_energy(step.data.soil_temperature, step.data.soil_ice)
++                        - _soil_energy(state.soil_temperature, state.soil_ice)) / DT
++            assert d_energy.dtype == jnp.float64
++            np.testing.assert_allclose(step.hfluxn - step.data.melt_heat_flux, d_energy,
++                                       rtol=1e-9, atol=1e-6)
++
++    def test_fluxes_are_published_at_the_new_skin(self):
++        step = _step(_seeded())
++        np.testing.assert_allclose(step.tskin, step.data.soil_temperature[0])
++
++
++class TestLimits:
++
++    def test_dry_bucket_without_snow_does_not_evaporate(self):
++        step = _step(_seeded(water=0.0, snow=0.0), q_air=2.0, precipitation=0.0)
++        np.testing.assert_allclose(step.evap, 0.0, atol=1e-12)
++        np.testing.assert_allclose(step.data.water, 0.0, atol=1e-12)
++
++    def test_wetter_bucket_evaporates_more(self):
++        dry = _step(_seeded(water=10.0), q_air=4.0, precipitation=0.0).evap
++        wet = _step(_seeded(water=100.0), q_air=4.0, precipitation=0.0).evap
++        assert bool(jnp.all(wet > dry)) and bool(jnp.all(dry > 0.0))
++
++    def test_one_step_cannot_take_more_than_the_land_holds(self):
++        step = _step(_seeded(water=1e-3, snow=0.0), q_air=0.5, precipitation=0.0,
++                     rsds_net=900.0)
++        assert bool(jnp.all(step.data.water > -1e-3))
++
++    def test_cold_air_turns_precipitation_into_snow(self):
++        cold = _step(_seeded(), t_air=265.0).data
++        warm = _step(_seeded(), t_air=285.0).data
++        np.testing.assert_allclose(cold.rain, 0.0)
++        np.testing.assert_allclose(cold.snowfall, 0.05e-3)
++        np.testing.assert_allclose(warm.snowfall, 0.0)
++        np.testing.assert_allclose(warm.rain, 0.05e-3)
++
++    def test_unset_carry_is_seeded_from_the_forcing(self):
++        out = _step(SlimLandData.zeros(SHAPE), precipitation=0.0).data
++        # stl_am 285 K start; a half-hour step moves the deep soil by far less than 1 K.
++        np.testing.assert_allclose(out.soil_temperature[-1], 285.0, atol=0.01)
++        assert bool(jnp.all(out.water > 0.0))
++
++
++def _t21(fmask_fraction=0.5):
++    from jcm.terrain import TerrainData
++    from jcm.utils import get_coords
++    coords = get_coords(np.linspace(0, 1, 9), spectral_truncation=21)
++    shape = coords.horizontal.nodal_shape
++    fmask = np.zeros(shape)
++    fmask[: int(shape[0] * fmask_fraction)] = 1.0
++    return coords, shape, TerrainData.from_coords(coords, fmask=fmask)
++
++
++def test_term_refuses_slim_without_properties():
++    from jcm.physics.speedy.speedy_terms import SpeedySurfaceFlux
++    term = SpeedySurfaceFlux(land_model="slim")
++    with pytest.raises(ValueError, match="slim_file"):
++        term.validate_forcing(ForcingData.zeros(SHAPE))
++    with pytest.raises(ValueError, match="land_model"):
++        SpeedySurfaceFlux(land_model="bucket")
++    with pytest.raises(ValueError, match="prescribed_fluxes"):
++        SpeedySurfaceFlux(land_model="slim", prescribed_fluxes=True)
++
++
++@pytest.mark.slow
++def test_a_t21_speedy_model_steps_with_the_slim_land():
++    """SPEEDY T21 with land_model=slim: finite, the land moves, the buckets stay sane."""
++    from jcm.model import Model
++    from jcm.physics.speedy.speedy_terms import speedy_physics
++
++    coords, shape, terrain = _t21()
++    base = default_forcing(coords.horizontal)
++    forcing = base.copy(slim_properties=uniform_properties(shape))
++    model = Model(coords=coords, terrain=terrain,
++                  physics=speedy_physics(land_model="slim"))
++    pred = model.run(forcing=forcing, save_interval=1.0, total_time=3.0)
++    assert bool(jnp.all(jnp.isfinite(pred.dynamics.temperature)))
++    carry = model._final_physics_state[SLIM_LAND_KEY]
++    for leaf in jax.tree.leaves(carry):
++        assert bool(jnp.all(jnp.isfinite(leaf)))
++    land = np.asarray(terrain.fmask) > 0.5
++    t_top = np.asarray(carry.soil_temperature)[0]
++    assert np.abs(t_top - np.asarray(base.stl_am))[land].max() > 0.1
++    water = np.asarray(carry.water)[land]
++    assert water.min() >= -1e-3 and water.max() <= 150.0 + 1e-3
+diff --git a/jcm/physics/surface/speedy_surface_flux.py b/jcm/physics/surface/speedy_surface_flux.py
+index 6316a495..8144c08e 100644
+--- a/jcm/physics/surface/speedy_surface_flux.py
++++ b/jcm/physics/surface/speedy_surface_flux.py
+@@ -379,6 +379,31 @@ def _land_fluxes(
+     return SurfaceTypeFluxes(ustr, vstr, shf, evap, rlus, hfluxn), tskin
+ 
+ 
++def _slim_land_fluxes(air, sfp, forcing, terrain, physics_data, esbc, rsds, rlds,
++                      t0, slim_data, slim_params):
++    """Land fluxes from the SLIM land (:mod:`jcm.physics.surface.speedy_slim_land`).
++
++    The momentum drag is SPEEDY's (:func:`_land_fluxes`); the heat and
++    moisture fluxes, the skin temperature and the new SLIM carry come from
++    SLIM's buckets and soil column.
++    """
++    from jcm.physics.surface.speedy_slim_land import slim_land_fluxes
++
++    forog = get_orog_land_sfc_drag(terrain.phis0, sfp.hdrag)
++    cdldv = sfp.cdl * air.rho_wind * forog
++    step = slim_land_fluxes(
++        rsds_net=rsds * (1.0 - physics_data.mod_radcon.alb_l), rlds=rlds,
++        t_air=air.t_land, q_air=air.q_land, t0=t0, psa=air.psa,
++        rho_wind=air.rho_wind, chl=sfp.chl, esbc=esbc,
++        precipitation=physics_data.convection.precnv + physics_data.condensation.precls,
++        data=slim_data, forcing=forcing, params=slim_params,
++        dt=physics_data.dt_seconds,
++        stability=lambda tskin: _stability_factor(tskin, air.t2_land, sfp))
++    fluxes = SurfaceTypeFluxes(-cdldv * air.u_bottom, -cdldv * air.v_bottom,
++                               step.shf, step.evap, step.rlus, step.hfluxn)
++    return fluxes, step.tskin, step.data
++
++
+ def _sea_fluxes(
+     air: NearSurfaceAir,
+     sfp: SurfaceFluxParameters,
+@@ -523,6 +548,49 @@ def get_surface_fluxes_by_type(
+ ) -> tuple[PhysicsTendency, PhysicsData, SurfaceFluxesByType | None]:
+     """Surface fluxes, their lowest-level tendencies and the per-type fluxes.
+ 
++    See :func:`_surface_fluxes_by_type` for the arguments.
++    """
++    tendencies, physics_data, by_type, _ = _surface_fluxes_by_type(
++        state, physics_data, parameters, forcing, terrain,
++        prescribed=prescribed, land_params=land_params)
++    return tendencies, physics_data, by_type
++
++
++@jit
++def get_surface_fluxes_by_type_slim(
++    state: PhysicsState,
++    physics_data: PhysicsData,
++    parameters: Parameters,
++    forcing: ForcingData,
++    terrain: TerrainData,
++    slim_data,
++    slim_params,
++    prescribed: PrescribedFluxes | None = None,
++):
++    """:func:`get_surface_fluxes_by_type` with the SLIM land.
++
++    ``slim_data`` is the carried :class:`~jcm.physics.surface.slim.slim_term.
++    SlimLandData` on SPEEDY's ``(ix, il)`` grid and ``slim_params`` SLIM's
++    :class:`~jcm.physics.surface.slim.slim_land.SlimParameters`. Returns the
++    same three values plus the new SLIM carry.
++    """
++    return _surface_fluxes_by_type(
++        state, physics_data, parameters, forcing, terrain,
++        prescribed=prescribed, slim=(slim_data, slim_params))
++
++
++def _surface_fluxes_by_type(
++    state: PhysicsState,
++    physics_data: PhysicsData,
++    parameters: Parameters,
++    forcing: ForcingData,
++    terrain: TerrainData,
++    prescribed: PrescribedFluxes | None = None,
++    land_params: LandModelParameters | None = None,
++    slim=None,
++):
++    """Surface fluxes, their lowest-level tendencies and the per-type fluxes.
++
+     Args:
+         state: Atmospheric state; the lowest level supplies the bulk-formula
+             air properties.
+@@ -549,6 +617,10 @@ def get_surface_fluxes_by_type(
+             carried anomaly ``physics_data.land_model.stl_anom``, and the
+             anomaly is stepped with this step's land-tile net heat flux
+             (:func:`step_slab_land`).
++        slim: ``(SlimLandData, SlimParameters)`` to run the SLIM land
++            (:mod:`jcm.physics.surface.speedy_slim_land`) in place of the
++            prescribed soil wetness and land temperature; ``None`` otherwise.
++            Exclusive with ``land_params``.
+ 
+     Returns:
+         The wind, temperature and humidity tendencies applied to the lowest
+@@ -576,16 +648,25 @@ def get_surface_fluxes_by_type(
+     # The land temperature the land tile sees: SPEEDY's prescribed
+     # climatology, or the slab land's (land_model.f90: ``stl_am = stl_lm``),
+     # i.e. that climatology plus the carried anomaly.
++    if slim is not None and land_params is not None:
++        raise ValueError("the slab land and the SLIM land are exclusive")
+     stl_land = forcing.stl_am
+     if land_params is not None:
+         stl_land = stl_land + physics_data.land_model.stl_anom.astype(stl_land.dtype)
+-    land_fluxes = lambda: _land_fluxes(
+-        air, sfp, forcing, terrain, physics_data, esbc, rsds, rlds, stl_land)
++    if slim is None:
++        land_fluxes = lambda: (*_land_fluxes(
++            air, sfp, forcing, terrain, physics_data, esbc, rsds, rlds, stl_land), None)
++    else:
++        land_fluxes = lambda: _slim_land_fluxes(
++            air, sfp, forcing, terrain, physics_data, esbc, rsds, rlds, t0, *slim)
+     no_land = jax.tree.map(lambda leaf: jnp.zeros(leaf.shape, leaf.dtype),
+                            jax.eval_shape(land_fluxes))
+-    land, tskin = jax.lax.cond(
++    land, tskin, slim_new = jax.lax.cond(
+         terrain.lfluxland, lambda _: land_fluxes(), lambda _: no_land, operand=None,
+     )
++    if slim is not None:
++        # The land the surface publishes is SLIM's top soil layer.
++        stl_land = tskin
+     sea, tsea = _sea_fluxes(air, sfp, forcing, physics_data, esbc, rsds, rlds)
+ 
+     merged = jax.tree.map(lambda over_land, over_sea:
+@@ -668,7 +749,7 @@ def get_surface_fluxes_by_type(
+         lowest(state.specific_humidity, merged.evap * rps * grdsig),
+     )
+ 
+-    return physics_tendencies, physics_data, by_type
++    return physics_tendencies, physics_data, by_type, slim_new
+ 
+ 
+ def step_slab_land(stl_anom, hfluxn_land, fmask, alb0, dt_seconds,
+-- 
+2.53.0.windows.2
+

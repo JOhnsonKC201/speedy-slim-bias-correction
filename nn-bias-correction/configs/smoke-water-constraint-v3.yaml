@@ -1,0 +1,26 @@
+# Formal smoke v3 for the water-constrained retrain. Set on 2026-12-06 AFTER
+# seeing v2 (the owner's decision, LOG.md): v2's one-month check fell in the
+# cold-start spin-up (the model starts dry and moistens; plain SPEEDY's own
+# P and E differ by 1 mm/day in that month), so the add-back limit is checked
+# on February-June after a January spin-up. The limit itself is unchanged.
+# The long-run falsifier (time-mean cap over 1979-2014) is unaffected.
+# Never edit after a run: write a new file, get a new hash.
+experiment: nn-bias-correction
+jcm: jax-gcm 3.1.0 (ae59369b), jaxlib 0.10.2 (CUDA 13 for training, CPU for AIMIP)
+cache:
+  root: /root/jcm/era5_cache_aimip_slab
+  land_model: slab
+years: {train: 1995-2009, select: 2010-2014}
+forcing: forcing_aimip_t31_7810_2501.nc
+arms: [column_zero, rain]
+seed: 0
+chain: experiments/campaigns/run_water_retrain.sh full {arm} 0
+aimip_check:
+  cmd: >
+    tools/run_aimip.py --land-model slab --forcing {forcing}
+    --term terms/online_term_t31_aimip_slab_{cz|rain}_s0_insol_vt.npz
+    --start 1979-01-01 --end 1979-07-01 --chunk-days 31
+criteria:
+  - fast test suite green on jax-gcm 3.1.0
+  - stage 1 finishes finite with held-out MSE ratio below 1.0 (better than the no-op)
+  - the six-month AIMIP run is finite and its global cap_water_flux, averaged over February-June 1979, is below 0.05 mm/day

@@ -1,0 +1,23 @@
+To: Dr. Duncan Watson-Parris
+Subject: SPEEDY bias correction: water constraint and slab land results
+
+Hi Duncan,
+
+Following your 3 December reply, I added a hard water constraint to the term, switched to SPEEDY's slab land (jax-gcm 3.1), retrained on 1995-2014 and ran the full AIMIP set (1979-2024 plus +2K and +4K) for two seeds of each of two constraint versions. Details are in progress_note.pdf; every number is in results.xlsx.
+
+Short version: the water budget is fixed, but the term no longer improves the model.
+
+1. Water closes. I tried two constraints: one that makes the term's humidity change sum to zero over each column, and an ACnet-style one where the term outputs a rain rate that removes exactly that water. In both, global P and E now agree to within 0.03 mm/day (1979-2014). In November it was 0.29 against 3.1.
+
+2. Skill is gone. Both versions are worse than plain slab-land SPEEDY on every temperature score at both seeds (near-surface T RMSE 2.63 K plain vs 3.36 to 3.69 K; T500 1.53 vs 2.41 to 4.10 K). Only q700 improves, and at one seed per version. By the test I set before the runs, both versions fail.
+
+3. Without the constraint the network would still remove about 2 mm/day of water, so it looks like most of the old term's temperature benefit came through drying the air.
+
+4. The terms also damp the response to uniform SST warming (land warms 1.05 to 1.44 K under +2K, plain 2.08 K). Plain slab land on its own fixes the land problem from November: land now warms more than with prescribed land (2.08 vs 1.54 K) and land rain rises with warming.
+
+Questions:
+- Is it worth trying a term that corrects temperature only and leaves humidity to SPEEDY, or should I write the water constraint up as a negative result?
+- For the rain version, the term ends up making about 90% of the rain. Is that acceptable at all?
+
+Best,
+Johnson

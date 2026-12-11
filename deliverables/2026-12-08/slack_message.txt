@@ -1,0 +1,14 @@
+Hi Dr. Duncan, sorry for the slow reply on the server! It was on my end, my key just wasn't loaded on my laptop. Access works fine now, and I've been using ds-serv8 for the AIMIP runs.
+
+Quick update since your 3 Dec email. I added a hard water constraint to the term (two versions: one where the term's humidity change sums to zero over each column, and an ACnet-style one where the term outputs a rain rate), switched to SPEEDY's slab land on jax-gcm 3.1, retrained on 1995-2014, and ran the full AIMIP set (1979-2024, +2K, +4K) for two seeds of each.
+
+Short version: the water budget is fixed, but the term no longer helps.
+- P and E now agree to within 0.03 mm/day (in November it was 0.29 vs 3.1)
+- but both versions are worse than plain SPEEDY on every temperature score (near-surface T RMSE 2.63 K plain vs 3.4-3.7 K), so it looks like most of the old term's benefit came from drying the air
+- slab land on its own fixes the land warming problem: 2.08 K under +2K vs 1.54 K with prescribed land
+
+The 2-page note and a spreadsheet with all the numbers are attached. Two questions at the end of the note: is a temperature-only term worth trying, or should I write the water constraint up as a negative result?
+
+One small thing: the main disk on ds-serv8 is full. I'll clear my old summer files from my home folder, but could I get a /scr/johnsonkc201 folder like the others have?
+
+Thanks!
